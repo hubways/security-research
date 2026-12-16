@@ -17,9 +17,16 @@ import logging
 import os
 import re
 import subprocess
-from typing import Optional
-from urllib.parse import urlparse
-from urllib.request import urlopen
+from typing import Optional, Union
+from urllib.parse import unquote, urljoin, urlparse
+from urllib.request import (
+    HTTPDefaultErrorHandler,
+    HTTPErrorProcessor,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    OpenerDirector,
+    UnknownHandler,
+)
 
 from lxml import etree
 
@@ -30,6 +37,91 @@ GIT = resolve_cli_tool("GIT_BIN", ("git",), "/usr/bin/git")
 
 _ETREE_HTML_PARSER = getattr(etree, "HTMLParser")
 _ETREE_PARSE = getattr(etree, "parse")
+
+_ALLOWED_SYZKALLER_HOSTS = frozenset({"syzkaller.appspot.com"})
+_ALLOWED_GCS_HOST = "storage.googleapis.com"
+_ALLOWED_GCS_PATH_PREFIXES = ("/syzkaller/", "/syzbot-assets/")
+URL_FETCH_TIMEOUT_SEC = 60
+
+
+class ValidatedRedirectHandler(HTTPRedirectHandler):
+    """Re-validates every HTTP redirect target against the URL allowlist."""
+
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urljoin(req.full_url, newurl)
+        if not is_allowed_syzkaller_url(resolved):
+            raise ValueError(
+                f"Blocked redirect to disallowed URL: {resolved}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def build_https_opener() -> OpenerDirector:
+    """Builds a urllib opener restricted to HTTPS with validated redirects."""
+    opener = OpenerDirector()
+    for handler in (
+        HTTPSHandler(),
+        ValidatedRedirectHandler(),
+        HTTPDefaultErrorHandler(),
+        HTTPErrorProcessor(),
+        UnknownHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _is_allowed_gcs_path(path: str) -> bool:
+    """Returns True if a GCS URL path stays within allowlisted prefixes."""
+    decoded = unquote(path)
+    if (
+        ".." in path.split("/")
+        or ".." in decoded.split("/")
+        or "\\" in decoded
+    ):
+        return False
+    return any(
+        path.startswith(prefix) and decoded.startswith(prefix)
+        for prefix in _ALLOWED_GCS_PATH_PREFIXES
+    )
+
+
+def is_allowed_syzkaller_url(url: str) -> bool:
+    """Returns True only for HTTPS URLs on allowlisted Syzkaller hosts."""
+    if not url or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        return False
+    result = urlparse(url)
+    try:
+        port = result.port
+    except ValueError:
+        return False
+    if (
+        result.scheme != "https"
+        or result.username is not None
+        or result.password is not None
+        or port not in (None, 443)
+    ):
+        return False
+    host = (result.hostname or "").lower()
+    if host in _ALLOWED_SYZKALLER_HOSTS:
+        return True
+    return host == _ALLOWED_GCS_HOST and _is_allowed_gcs_path(result.path)
+
+
+def fetch_syzkaller_url(url: str) -> bytes:
+    """Downloads an allowlisted HTTPS Syzkaller URL with validated redirects."""
+    if not is_allowed_syzkaller_url(url):
+        raise ValueError(f"Disallowed syzkaller URL: {url}")
+    opener = build_https_opener()
+    with opener.open(url, timeout=URL_FETCH_TIMEOUT_SEC) as response:
+        return response.read()
+
+
+@dataclass(frozen=True)
+class StreamFileSource:
+    """Represents a local JSON/JSONL file streamed directly from disk."""
+
+    path: str
 
 
 @dataclass(frozen=True)
@@ -50,16 +142,11 @@ def sk_cov_url_or_file(source: str) -> str:
     if os.path.isfile(expanded) and os.access(expanded, os.R_OK):
         return expanded
     result = urlparse(source)
-    if (
-        result.scheme == "file"
-        and os.path.isfile(result.path)
-        and os.access(result.path, os.R_OK)
-    ):
-        return source
-    is_syz_domain = any(
-        kw in (result.path + result.netloc) for kw in ("syzbot", "syzkaller")
-    )
-    if result.scheme and result.netloc and is_syz_domain:
+    if result.scheme == "file" and not result.netloc:
+        local_path = unquote(result.path)
+        if os.path.isfile(local_path) and os.access(local_path, os.R_OK):
+            return local_path
+    if is_allowed_syzkaller_url(source):
         return source
     logging.critical(
         "File not found or unreadable, and not a valid syzbot/syzkaller"
@@ -98,9 +185,11 @@ def _read_file_head(filepath: str, size: int = 16384) -> str:
         return ""
 
 
-def is_json_source(source: str, text_data: str) -> bool:
+def is_json_source(
+    source: str, text_data: Union[str, StreamFileSource]
+) -> bool:
     """Checks if a source is JSON or JSONL based on extension or prefix."""
-    if text_data.startswith("__STREAM_FILE__:"):
+    if isinstance(text_data, StreamFileSource):
         return True
     lower_src = source.lower()
     if any(
@@ -128,10 +217,10 @@ def _stream_json_handle(f):
         yield json.loads(stripped)
 
 
-def _iter_json_records(data_str: str):
-    """Yields JSON records from a string or a streamed local file marker."""
-    if data_str.startswith("__STREAM_FILE__:"):
-        filepath = data_str[len("__STREAM_FILE__:") :]
+def _iter_json_records(data_src: Union[str, StreamFileSource]):
+    """Yields JSON records from a string or a streamed local file source."""
+    if isinstance(data_src, StreamFileSource):
+        filepath = data_src.path
         if is_gzipped_file(filepath):
             with gzip.open(
                 filepath, "rt", encoding="utf-8", errors="replace"
@@ -141,11 +230,11 @@ def _iter_json_records(data_str: str):
             with open(filepath, "r", encoding="utf-8", errors="replace") as f:
                 yield from _stream_json_handle(f)
     else:
-        stripped = data_str.lstrip()
+        stripped = data_src.lstrip()
         if stripped.startswith("["):
-            yield from json.loads(data_str)
+            yield from json.loads(data_src)
         else:
-            for line in data_str.splitlines():
+            for line in data_src.splitlines():
                 if line.strip():
                     yield json.loads(line)
 
@@ -162,12 +251,14 @@ def _extract_cov_lines_from_item(cov_item: dict) -> list[int]:
     return lines
 
 
-def get_json_data(data_str: str) -> tuple[list, list, list]:
+def get_json_data(
+    data_src: Union[str, StreamFileSource],
+) -> tuple[list, list, list]:
     """Parses JSON/JSONL coverage report data into path, cov, and prog lists."""
     path_dict = {}
     prog_list = []
     cov_set = set()
-    for prog_id, record in enumerate(_iter_json_records(data_str)):
+    for prog_id, record in enumerate(_iter_json_records(data_src)):
         prog_code = record.get("program", "").strip()
         if not prog_code:
             continue
@@ -202,7 +293,7 @@ def get_sk_cov_data(save_file: str, sk_cov_sources: list) -> dict:
                     "Streaming local JSON/JSONL file %s without loading RAM",
                     source,
                 )
-                out[source] = f"__STREAM_FILE__:{source}"
+                out[source] = StreamFileSource(source)
                 continue
             logging.info("Getting data from local file %s", source)
             with open(source, mode="rb") as file:
@@ -210,8 +301,7 @@ def get_sk_cov_data(save_file: str, sk_cov_sources: list) -> dict:
         else:
             logging.info("Getting data from URL %s", source)
             is_url = True
-            with urlopen(source) as response:
-                data = response.read()
+            data = fetch_syzkaller_url(source)
         if is_gzipped(data):
             logging.info("Decompressing gzip data...")
             data = gzip.decompress(data)
@@ -321,7 +411,7 @@ def get_html_syzk_cov(html_data: str) -> list:
 
 def get_html_path(html_data: str) -> list:
     """Extracts file IDs and kernel file paths from an HTML coverage report."""
-    html_parser = _ETREE_HTML_PARSER()
+    html_parser = _ETREE_HTML_PARSER(no_network=True)
     tree = _ETREE_PARSE(StringIO(html_data), html_parser)
     a_tag_list = tree.xpath(
         './/a[@id and @href and contains(@onclick,"onFileClick")]'
@@ -447,8 +537,8 @@ def extract_cov_commit(sources: list, sources_dict: dict) -> str:
             return m.group(1)
 
     for _, data in sources_dict.items():
-        if data.startswith("__STREAM_FILE__:"):
-            head = _read_file_head(data[len("__STREAM_FILE__:") :])
+        if isinstance(data, StreamFileSource):
+            head = _read_file_head(data.path)
         else:
             head = data[:16384]
 
@@ -463,23 +553,26 @@ def extract_cov_commit(sources: list, sources_dict: dict) -> str:
 
 def ensure_commit_in_repo(repo_dir: str, commit: str) -> str:
     """Ensures that the given commit or tag exists in repo_dir."""
+    if (
+        not commit
+        or commit.startswith("-")
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in commit)
+    ):
+        raise ValueError(f"Invalid git commit or tag reference: {commit!r}")
+    rev_cmd = [
+        GIT,
+        "-C",
+        repo_dir,
+        "rev-parse",
+        "--verify",
+        f"{commit}^{{commit}}",
+    ]
     try:
         sha = (
-            subprocess.check_output(
-                [
-                    GIT,
-                    "-C",
-                    repo_dir,
-                    "rev-parse",
-                    "--verify",
-                    f"{commit}^{{commit}}",
-                ],
-                stderr=subprocess.DEVNULL,
-            )
+            subprocess.check_output(rev_cmd, stderr=subprocess.DEVNULL)
             .decode("utf-8")
             .strip()
         )
-        return sha
     except subprocess.CalledProcessError as exc:
         is_shallow = (
             subprocess.check_output(
@@ -489,32 +582,24 @@ def ensure_commit_in_repo(repo_dir: str, commit: str) -> str:
             .strip()
             == "true"
         )
-        if is_shallow:
-            logging.info(
-                "Commit '%s' not found in shallow repo %s; "
-                "running 'git fetch --unshallow'...",
-                commit,
-                repo_dir,
-            )
-            subprocess.run(
-                [GIT, "-C", repo_dir, "fetch", "--unshallow"], check=True
-            )
-            sha = (
-                subprocess.check_output([
-                    GIT,
-                    "-C",
-                    repo_dir,
-                    "rev-parse",
-                    "--verify",
-                    f"{commit}^{{commit}}",
-                ])
-                .decode("utf-8")
-                .strip()
-            )
-            return sha
-        raise ValueError(
-            f"Commit or tag '{commit}' not found in git repository: {repo_dir}"
-        ) from exc
+        if not is_shallow:
+            raise ValueError(
+                f"Commit or tag '{commit}' not found in git repository:"
+                f" {repo_dir}"
+            ) from exc
+        logging.info(
+            "Commit '%s' not found in shallow repo %s; "
+            "running 'git fetch --unshallow'...",
+            commit,
+            repo_dir,
+        )
+        subprocess.run(
+            [GIT, "-C", repo_dir, "fetch", "--unshallow"], check=True
+        )
+        sha = subprocess.check_output(rev_cmd).decode("utf-8").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        raise ValueError(f"Unexpected git commit SHA output: {sha!r}")
+    return sha
 
 
 def parse_git_diff_u0(diff_text: str) -> dict:
@@ -678,9 +763,17 @@ def remap_coverage_data(
         target_sha[:12],
     )
     file_changes = parse_git_diff_u0(
-        subprocess.check_output(
-            [GIT, "-C", repo_dir, "diff", "-U0", "-M", cov_sha, target_sha]
-        ).decode("utf-8", errors="replace")
+        subprocess.check_output([
+            GIT,
+            "-C",
+            repo_dir,
+            "diff",
+            "-U0",
+            "-M",
+            cov_sha,
+            target_sha,
+            "--",
+        ]).decode("utf-8", errors="replace")
     )
     if not file_changes:
         logging.info(

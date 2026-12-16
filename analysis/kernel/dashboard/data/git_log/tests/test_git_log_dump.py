@@ -441,6 +441,47 @@ class TestMain(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 git_log_dump.main()
 
+    def test_parse_git_log_records_rejects_path_traversal(self):
+        """Test _build_file_records refuses files outside repo_folder."""
+        with tempfile.TemporaryDirectory() as parent_dir:
+            repo_dir = os.path.join(parent_dir, "repo")
+            os.makedirs(repo_dir)
+            outside = os.path.join(parent_dir, "outside.c")
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write("SECRET_DATA\n")
+            os.symlink(outside, os.path.join(repo_dir, "escape.c"))
+
+            rows = git_log_dump.parse_git_log_records(
+                repo_dir,
+                [
+                    "1,1:../outside.c,1680000000,deadbeef",
+                    f"1,1:{outside},1680000000,deadbeef",
+                    "1,1:escape.c,1680000000,deadbeef",
+                ],
+            )
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertEqual(row[5], "")
+
+    @patch("subprocess.Popen")
+    def test_run_parallel_git_log_filters_unsafe_locations(self, mock_popen):
+        """Test run_parallel_git_log rejects unsafe or out-of-repo specs."""
+        with tempfile.TemporaryDirectory() as parent_dir:
+            repo_dir = os.path.join(parent_dir, "repo")
+            os.makedirs(repo_dir)
+            outside = os.path.join(parent_dir, "outside.c")
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write("int x;\n")
+            unsafe_locs = [
+                ("f1", "../outside.c", 1, 1),
+                ("f2", "-flag.c", 1, 1),
+                ("f3", "bad%H.c", 1, 1),
+                ("f4", "bad,comma.c", 1, 1),
+            ]
+            with self.assertRaises(ValueError):
+                git_log_dump.run_parallel_git_log(repo_dir, unsafe_locs, 1)
+            mock_popen.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

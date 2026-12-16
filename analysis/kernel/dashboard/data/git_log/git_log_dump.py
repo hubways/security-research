@@ -168,13 +168,14 @@ class _ParallelGitLogRunner:
         if self._stop_event.is_set():
             return [], False
 
+        safe_fmt_spec = spec.replace("%", "%%")
         cmd = [
             self._git_bin,
             "--no-pager",
             "log",
             "-n",
             "1",
-            f"--format={spec},%at,%H",
+            f"--format={safe_fmt_spec},%at,%H",
             "--no-patch",
             "-L",
             spec,
@@ -298,6 +299,24 @@ class _ParallelGitLogRunner:
         return all_lines, total_failed
 
 
+def _is_safe_git_log_loc(repo_folder: str, loc: tuple) -> bool:
+    """Returns True if a location tuple is safe to pass to `git log -L`."""
+    rel_path = str(loc[1])
+    if (
+        not rel_path
+        or rel_path.startswith("-")
+        or any(ch in rel_path for ch in (",", "%", "\n", "\r"))
+    ):
+        return False
+    try:
+        start_line, end_line = int(loc[2]), int(loc[3])
+    except (TypeError, ValueError):
+        return False
+    if start_line < 1 or end_line < start_line:
+        return False
+    return _resolve_repo_file(repo_folder, rel_path) is not None
+
+
 def run_parallel_git_log(
     repo_folder: str,
     function_locations: list,
@@ -306,9 +325,20 @@ def run_parallel_git_log(
 ) -> list[str]:
     """Runs parallel git log for deduplicated function spans via threads."""
     git_exe = git_bin or GIT
+    safe_locations = [
+        loc
+        for loc in function_locations
+        if _is_safe_git_log_loc(repo_folder, loc)
+    ]
+    skipped = len(function_locations) - len(safe_locations)
+    if skipped:
+        logging.warning(
+            "Skipped %d location(s) with invalid or out-of-repo paths.",
+            skipped,
+        )
     unique_specs = list(
         dict.fromkeys(
-            f"{loc[2]},{loc[3]}:{loc[1]}" for loc in function_locations
+            f"{int(loc[2])},{int(loc[3])}:{loc[1]}" for loc in safe_locations
         )
     )
     if not unique_specs:
@@ -370,6 +400,21 @@ def _parse_raw_log_entries(
     return entries_by_file
 
 
+def _resolve_repo_file(repo_folder: str, file_path: str) -> Optional[str]:
+    """Resolves file_path inside repo_folder, rejecting path escapes."""
+    if not repo_folder or not file_path or os.path.isabs(file_path):
+        return None
+    base_dir = os.path.realpath(repo_folder)
+    candidate = os.path.realpath(os.path.join(base_dir, file_path))
+    try:
+        common = os.path.commonpath([base_dir, candidate])
+    except ValueError:
+        return None
+    if common != base_dir or candidate == base_dir:
+        return None
+    return candidate if os.path.isfile(candidate) else None
+
+
 def _build_file_records(
     repo_folder: str,
     file_path: str,
@@ -377,8 +422,8 @@ def _build_file_records(
     fn_by_loc: dict[tuple[str, int, int], str],
 ) -> list[tuple[int, int, str, int, str, str, str]]:
     """Reads `file_path` once and returns SQLite row tuples for its entries."""
-    full_path = os.path.join(repo_folder, file_path)
-    if os.path.isfile(full_path):
+    full_path = _resolve_repo_file(repo_folder, file_path)
+    if full_path:
         with open(full_path, "r", encoding="utf-8", errors="ignore") as fh:
             file_lines = fh.readlines()
     else:
